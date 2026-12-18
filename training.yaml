@@ -1,0 +1,230 @@
+# configs/training.yaml
+process_training:
+    type: trainer
+    module_class_name: job_framework.process.Trainer
+    config:
+      # ---------------- Paths ----------------
+      # Relative local paths below (target_roi_path, entropy_prior_source, output_local_dir,
+      # model_input_path) are resolved against base_dir. Omit base_dir to use the working directory.
+      # base_dir: "/opt/ml/processing/input/"
+      data_path: "s3://cde-pci-train/citizen_data/transient/advanced_analytics/lokesh/MMM_US/Data_pipeline/mmm_framework/data_prep/dry_run/op/train_v1.parquet"
+
+      # ---------------- Columns / dates ----------------
+      date_column: "Week_Start"
+      sales_col: "transient_revenue"     # raw target column in the data
+      target_col: "y"                    # name it is renamed to inside the model
+      dim_column: "Property_Type"        # omit for a single-dimension model
+      fill_na_value: 0                   # set to null to keep NaNs
+
+      train_test_split_date: "2025-05-25"   # rows <= this date -> train, later rows -> test. Must be on/after roi_calibration.period_end
+      # data_start_date: "2022-01-01"       # optional: drop rows before this date
+      # data_end_date: "2025-11-30"         # optional: drop rows after this date (must be later than the split date or test will be empty)
+
+      cost_columns:                      # order here = model channel order
+        - "Branded_Paid_Search"
+        - "Generic_Paid_Search"
+        - "Total_Affiliate"
+        - "Traditional_Meta"
+        - "Sponsored_Meta"
+        - "LF_Social"
+        - "LF_Display"
+        - "LF_OLV"
+        - "Enterprise_Linear_TV"
+        - "Branded_Linear_TV"
+        - "UF_Social"
+        - "FEP"
+        - "UF_OLV"
+        - "UF_Display"
+        - "Total_Audio"
+        - "Digital_Partnerships"
+        - "TABA"
+        - "OOH"
+        - "Other"
+        - "PMax"
+        - "OTA_Spend"
+
+      control_columns:
+        - "Google_Hotel_Search"
+        - "total_adr"
+        - "Youtube_Hotel_Search"
+        - "TSA_Volume"
+        - "rooms_available"
+        - "hldy_Christmas_ind"
+        - "HLT_BNSA_Ratio"
+        - "HLT_EXP"
+
+      # ---------------- ROI calibration ----------------
+      # Each iteration: fit -> ROI per channel for the period -> compare with target band ->
+      # multiply that channel's entropy prior by a tier multiplier -> refit.
+      roi_calibration:
+        enabled: true
+        target_roi_path: "config/target_roi.csv"   # long format: one row per channel (e.g. Nov 2025 targets)
+        channel_col: "channel"
+        roi_col: "target_roi"
+
+        # ROI window (inclusive, on date_column). Must be inside the training period.
+        period_start: "2025-11-01"
+        period_end: "2025-11-30"
+
+        # Accepted band: target -20% .. target +30%
+        lower_tolerance_pct: 20
+        upper_tolerance_pct: 30
+
+        # gap_pct = |model ROI - target| / target * 100; the first tier with gap <= max_gap_pct is used,
+        # max_gap_pct: null = any larger gap
+        decrease_tiers:            # model ROI above band -> shrink the prior
+          - {max_gap_pct: 60,   multiplier: 0.8}
+          - {max_gap_pct: 100,  multiplier: 0.6}
+          - {max_gap_pct: null, multiplier: 0.4}
+        increase_tiers:            # model ROI below band -> widen the prior
+          - {max_gap_pct: 40,   multiplier: 1.2}
+          - {max_gap_pct: 60,   multiplier: 1.4}
+          - {max_gap_pct: null, multiplier: 1.6}
+
+        max_iterations: 5
+        min_sigma: 0.0001                 # entropy priors never go below / above these
+        max_sigma: 1.0
+        roi_statistic: "mean"             # "mean" or "median" over posterior draws
+        contribution_var: "channel_contribution_original_scale"
+
+        # Which rows count. Revenue: all property types. Cost: only Comparable rows
+        # (matches the pivot filters in the manual ROI sheet). Use {} for no filter.
+        revenue_filter: {}
+        cost_filter:
+          Property_Type: ["Comparable"]
+
+        # Per-iteration long export like the manual one:
+        # date, Property_Type, variable, incremental_revenue, cost, media_channel_ind
+        export_contributions: true
+        export_variables:
+          - "channel_contribution_original_scale"
+          - "control_contribution_original_scale"
+          - "intercept_contribution_original_scale"
+          - "yearly_seasonality_contribution_original_scale"
+
+        calibrated_ref_suffix: "_roi_calibrated"
+        calibration_output_s3_prefix: "s3://cde-pci-train/citizen_data/transient/advanced_analytics/lokesh/MMM_US/Data_pipeline/mmm_framework/training/dry_run/op/"
+
+      # ---------------- Model ----------------
+      model_config:
+          lmax: 8
+          yearly_seasonality: 4
+          time_varying_intercept: false
+          time_varying_media: false
+
+          saturation:
+              type: "logistic"
+              entropy_prior_source: "config/entropy_priors.json"
+              entropy_prior_ref: "default_mmm_prior_2026 model_final"
+              # Only used when the ref is type "spend_share"; overrides that ref's JSON params.
+              # sigma = max(share**alpha * beta, min_sigma)  -> higher spend share = wider prior
+              # spend_share_config:
+              #     alpha: 1.0
+              #     beta: 1.0
+              #     min_sigma: 0.001
+              #     lookback_window: 8      # most recent N weeks; omit for the whole train period
+              priors:
+                  lam:
+                    dist: "Gamma"
+                    dims: ["Property_Type", "channel"]
+                    mu:
+                      dist: "LogNormal"
+                      mu: 1.0986    # log(3)
+                      sigma: 0.4054 # log(1.5)
+                      dims: ["channel"]
+                    sigma:
+                      dist: "LogNormal"
+                      mu: 0         # log(1)
+                      sigma: 0.4054 # log(1.5)
+                      dims: ["channel"]
+
+          adstock:
+              type: "geometric"
+              priors:
+                  alpha:
+                    dist: "Beta"
+                    alpha: 2
+                    beta: 3
+                    dims: ["channel"]
+
+          scaling:
+              channel: {method: "max", dims: []}
+              target:  {method: "max", dims: []}
+
+          trend:
+              enabled: true
+              n_changepoints: 5
+              include_intercept: false
+              prefix: "trend"
+              priors:
+                  delta:
+                    dist: "Laplace"
+                    mu: 0
+                    b:
+                      dist: "HalfNormal"
+                      sigma: 0.2
+                    dims: ["changepoint", "Property_Type"]
+
+          # Variables to also store in original scale. channel_contribution is needed for ROI calibration.
+          # To include the trend, add its contribution variable; check the exact name in the
+          # "Contribution variables not in model" log line or mmm.model.named_vars.
+          contribution_variables:
+              - "channel_contribution"
+              - "control_contribution"
+              - "intercept_contribution"
+              - "yearly_seasonality_contribution"
+
+          priors:
+              intercept:
+                  dist: "Normal"
+                  mu: 0.6
+                  sigma: 0.01
+                  dims: ["Property_Type"]
+              gamma_control:
+                  dist: "Normal"
+                  mu: 0
+                  sigma: 0.05
+                  dims: ["control"]
+              gamma_fourier:
+                  dist: "Laplace"
+                  mu: 0
+                  dims: ["Property_Type", "fourier_mode"]
+                  b:
+                    dist: "HalfNormal"
+                    sigma: 0.2
+              likelihood:
+                  dist: "TruncatedNormal"
+                  lower: 0
+                  dims: ["Week_Start", "Property_Type"]
+                  sigma:
+                    dist: "HalfNormal"
+                    sigma:
+                      dist: "HalfNormal"
+                      sigma: 1.5
+
+      sampler_config:
+          draws: 2000
+          # tune: 1000
+          chains: 4
+          target_accept: 0.8
+          progressbar: true
+          # nuts_sampler: "nutpie"          # omit to auto-pick nutpie if installed, else pymc
+
+      random_seed: 42
+      pytensor_mode: "NUMBA"              # omit to keep PyTensor's default
+
+      # ---------------- Outputs ----------------
+      plots:
+          saturation_curves:
+              enabled: true
+              width_per_col: 8
+              height_per_row: 4
+              original_scale: true
+              dpi: 300
+      # artifact_names:                     # optional: rename output files
+      #     model: "model.nc"
+
+      load_model: false
+      model_input_path: ""                  # used when load_model: true
+      output_local_dir: "/opt/ml/processing/output/"
+      output_model_s3: "s3://cde-pci-train/citizen_data/transient/advanced_analytics/lokesh/MMM_US/Data_pipeline/mmm_framework/training/dry_run/op/model_123.nc"
