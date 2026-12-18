@@ -1,0 +1,164 @@
+# configs/training.yaml
+process_training:
+    type: trainer
+    module_class_name: job_framework.process.Trainer
+    config:
+      # Data inputs (either supply data_path pointing to a parquet file, or inject data_df in tests)
+      data_path: "s3://cde-pci-train/citizen_data/transient/advanced_analytics/lokesh/MMM_US/Data_pipeline/mmm_framework/data_prep/dry_run/op/train_v1.parquet"
+      # data_path: "s3://cde-pci-train/citizen_data/transient/advanced_analytics/MMM/US/Data_prep/Mar_2026/US_MMM_data_wcomp_till_Feb.csv"
+      # data_path: "/home/sagemaker-user/mmm-modelling-framework/US_MMM_data_wcomp_till_Feb.csv"
+      # OR for local/dev use:
+      # data_path: "/opt/ml/processing/input/data/dryrun_train_v4.parquet"
+
+      # Column names / split
+      date_column: "Week_Start"                     # name of the date column in your data
+      train_test_split_date: "2025-05-25"           # ISO date string: rows <= this date -> train, else test
+      sales_col: "transient_revenue"       # target column name
+      dim_column: "Property_Type"          # Dimension column
+      cost_columns:                                  # list of media (spend) columns used by MMM
+        - "Branded_Paid_Search"
+        - "Generic_Paid_Search"
+        - "Total_Affiliate"
+        - "Traditional_Meta"
+        - "Sponsored_Meta"
+        - "LF_Social"
+        - "LF_Display"
+        - "LF_OLV"
+        - "Enterprise_Linear_TV"
+        - "Branded_Linear_TV"
+        - "UF_Social"
+        - "FEP"
+        - "UF_OLV"
+        - "UF_Display"
+        - "Total_Audio"
+        - "Digital_Partnerships"
+        - "TABA"
+        - "OOH"
+        - "Other"
+        - "PMax"
+        - "OTA_Spend"
+        
+      control_columns:                               # optional control columns (e.g., price, promo)
+        - "Google_Hotel_Search"
+        - "total_adr"
+        - "Youtube_Hotel_Search"
+        - "TSA_Volume"
+        - "rooms_available"
+        - "hldy_Christmas_ind"
+        - "HLT_BNSA_Ratio"
+        - "HLT_EXP"
+        
+
+      # ROI calibration: compare model ROI with targeted ROI and re-tune entropy priors (saturation beta sigma)
+      roi_calibration:
+        enabled: true
+        # target_roi_path: "s3://cde-pci-train/citizen_data/transient/advanced_analytics/lokesh/MMM_US/Data_pipeline/mmm_framework/training/target_roi.csv"  # long format: one row per channel
+        target_roi_path: "config/target_roi.csv"
+        channel_col: "channel"            # channel name column in the target file
+        roi_col: "target_roi"             # targeted ROI column in the target file
+        tolerance: 5                      # ROI within target +/- tolerance is acceptable
+        tolerance_type: "absolute"        # "absolute" (ROI units) or "percent" (% of target)
+        max_iterations: 2                # stop after this many retrains even if not on target
+        step_size: 0.7                    # damping exponent on (target/model ROI); 1.0 = full correction
+        min_adjust_factor: 0.5            # max shrink of an entropy prior per iteration
+        max_adjust_factor: 2.0            # max growth of an entropy prior per iteration
+        min_sigma: 0.0001                 # floor for entropy priors
+        max_sigma: 1.0                    # cap for entropy priors
+        roi_statistic: "mean"             # "mean" or "median" of posterior contribution
+        calibration_output_s3_prefix: "s3://cde-pci-train/citizen_data/transient/advanced_analytics/lokesh/MMM_US/Data_pipeline/mmm_framework/training/dry_run/op/"  # optional
+
+      # MMM model / sampler configuration (example placeholders)
+      model_config:
+          saturation:        # name to look up in function_mapper
+            # This stores the raw values used to build the sigma matrix
+              type: "logistic"
+              # entropy_prior_mode: "manual"   # or "spend_share"
+              # entropy_prior_source: "/home/sagemaker-user/mmm-modelling-framework/src/config/entropy_priors.json"
+              entropy_prior_source: "config/entropy_priors.json"
+              entropy_prior_ref: "default_mmm_prior_2026 model_final"
+              spend_share_config:
+                  lookback_window: 8   # optional
+                  smoothing: 0.3       # optional
+                  min_value: 0.001     # avoid zeros
+              priors:
+                  lam:
+                    dist: "Gamma"
+                    dims: ["Property_Type", "channel"]
+                    mu:
+                      dist: "LogNormal"
+                      mu: 1.0986  # np.log(3)
+                      sigma: 0.4054 # np.log(1.5)
+                      dims: ["channel"]
+                    sigma:
+                      dist: "LogNormal"
+                      mu: 0 # np.log(1)
+                      sigma: 0.4054 # np.log(1.5)
+                      dims: ["channel"]
+          adstock:              # name to look up in
+              type: "geometric"
+              priors:
+                  alpha:
+                    dist: "Beta"
+                    alpha: 2
+                    beta: 3
+                    dims: ["channel"]
+          lmax: 8
+          yearly_seasonality: 4
+          time_varying_intercept: false
+          time_varying_media: false
+        # add any priors/weights expected by your _convert_dict_to_prior logic
+        # e.g. channel_priors:
+        #   channel_A_spend: {mu: 0.1, sigma: 0.05}
+        # New Priors Section
+          priors:
+              intercept:
+                  dist: "Normal"
+                  mu: 0.6
+                  sigma: 0.01
+                  dims: ["Property_Type"]
+                
+              gamma_control:
+                  dist: "Normal"
+                  mu: 0
+                  sigma: 0.05
+                  dims: ["control"]
+            
+              gamma_fourier:
+                  dist: "Laplace"
+                  mu: 0
+                  dims: ["Property_Type", "fourier_mode"]
+                  b:
+                    dist: "HalfNormal"
+                    sigma: 0.2
+            
+              likelihood:
+                  dist: "TruncatedNormal"
+                  lower: 0
+                  dims: ["Week_Start", "Property_Type"]
+                  sigma:
+                    dist: "HalfNormal"
+                    sigma:
+                      dist: "HalfNormal"
+                      sigma: 1.5
+          
+
+      sampler_config:
+          draws: 2000
+          # tune: 1000
+          chains: 4
+          # cores: 4
+          target_accept: 0.8
+          progressbar: true
+
+      # Misc
+      random_seed: 42
+      load_model: false
+      model_input_path: ""                       # used when load_model: true
+      # Local directory inside container or CI where artifacts (model, plots) are written
+      # output_local_dir: "./temp/"
+      # output_local_dir: "s3://cde-pci-train/citizen_data/transient/advanced_analytics/lokesh/MMM_US/Data_pipeline/mmm_framework/training/dry_run/op/"
+      # output_local_dir: "/home/sagemaker-user/mmm-modelling-framework/output/"
+      output_local_dir: "/opt/ml/processing/output/"
+      # Optional S3 path to upload the saved model (if you want artifacts persisted)
+      output_model_s3: "s3://cde-pci-train/citizen_data/transient/advanced_analytics/lokesh/MMM_US/Data_pipeline/mmm_framework/training/dry_run/op/model_123.nc"
+
